@@ -8,9 +8,10 @@
 * `tool(...)` registers a tool and `check_args(...)` validates its arguments against a small
   JSON-Schema subset. The tools themselves live in `festival_planner/mcp/tools.py`.
 
-Auth is `@requires("read")` on every route here, so any token reaches the endpoint; a read token
-is shown only the read tools and is refused the write ones. Tools get `g.actor`, which comes from
-the token's name, never from the request.
+Auth is `@requires("read")` on every route here, so any token (or, with `CF_MCP_AUD` set, any
+`/mcp` Access JWT that maps to a scope) reaches the endpoint; a read identity is shown only the
+read tools and is refused the write ones. Tools get `g.actor`, which comes from the token's name
+or the JWT's identity, never from the request body.
 """
 
 from __future__ import annotations

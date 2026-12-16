@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from festival_planner.config import Config, ConfigError, Token, load_config
+from festival_planner.config import Config, ConfigError, ServiceToken, Token, load_config
 from festival_planner.web import create_app
 
 EXAMPLE = Path(__file__).resolve().parent.parent / "config.example.toml"
@@ -59,6 +59,7 @@ def test_loads_example_config():
         ("T-1", 1),
     )
     assert cfg.organizers[1].aliases == ("organizer-b@example.org",)
+    assert [o.mcp_scope for o in cfg.organizers] == ["write", "none"]
     assert cfg.mcp_tokens == () and cfg.dev_auth_email is None
 
 
@@ -106,6 +107,112 @@ def test_secrets_come_from_env_only(tmp_path):
 def test_cf_values_must_be_set_together(tmp_path):
     with pytest.raises(ConfigError):
         load_config(write_config(tmp_path, minimal()), env={"CF_AUD": "aud-tag"})
+
+
+CF_ENV = {"CF_TEAM_DOMAIN": "example-team.example.com", "CF_AUD": "web-aud-tag"}
+CLIENT_A = "0123456789abcdef0123456789abcdef.access"
+CLIENT_B = "fedcba9876543210fedcba9876543210.access"
+
+
+def test_cf_mcp_aud_is_optional_and_parsed(tmp_path):
+    path = write_config(tmp_path, minimal())
+    cfg = load_config(path, env=CF_ENV)
+    assert cfg.cf_mcp_aud is None and cfg.mcp_service_tokens == ()
+    cfg = load_config(path, env={**CF_ENV, "CF_MCP_AUD": " mcp-aud-tag "})
+    assert cfg.cf_mcp_aud == "mcp-aud-tag"
+
+
+def test_cf_mcp_aud_needs_cf_team_domain(tmp_path):
+    with pytest.raises(ConfigError, match="CF_TEAM_DOMAIN"):
+        load_config(write_config(tmp_path, minimal()), env={"CF_MCP_AUD": "mcp-aud-tag"})
+
+
+@pytest.mark.parametrize("value", ["web-aud-tag", "WEB-AUD-TAG", " web-aud-tag "])
+def test_cf_mcp_aud_must_differ_from_cf_aud(tmp_path, value):
+    with pytest.raises(ConfigError, match="separate"):
+        load_config(write_config(tmp_path, minimal()), env={**CF_ENV, "CF_MCP_AUD": value})
+
+
+def test_organizer_mcp_scope(tmp_path):
+    body = """
+        [[organizers]]
+        email = "organizer-a@example.com"
+        display_name = "Organizer A"
+        mcp_scope = "write"
+
+        [[organizers]]
+        email = "organizer-b@example.com"
+        display_name = "Organizer B"
+        mcp_scope = "read"
+
+        [[organizers]]
+        email = "organizer-c@example.com"
+        display_name = "Organizer C"
+        mcp_scope = "none"
+
+        [[organizers]]
+        email = "organizer-d@example.com"
+        display_name = "Organizer D"
+        """
+    cfg = load_config(write_config(tmp_path, minimal(organizers=body)), env={})
+    assert [o.mcp_scope for o in cfg.organizers] == ["write", "read", "none", "none"]
+
+
+@pytest.mark.parametrize("value", ['"admin"', '"Write"', '""', "true", '["write"]'])
+def test_bad_mcp_scope_rejected(tmp_path, value):
+    body = f"""
+        [[organizers]]
+        email = "organizer-a@example.com"
+        display_name = "Organizer A"
+        mcp_scope = {value}
+        """
+    with pytest.raises(ConfigError, match="mcp_scope"):
+        load_config(write_config(tmp_path, minimal(organizers=body)), env={})
+
+
+def test_mcp_service_tokens_parse(tmp_path):
+    env = {
+        **CF_ENV,
+        "CF_MCP_AUD": "mcp-aud-tag",
+        "MCP_SERVICE_TOKENS": f"duet:read:{CLIENT_A}, robot:write:{CLIENT_B}",
+    }
+    cfg = load_config(write_config(tmp_path, minimal()), env=env)
+    assert cfg.mcp_service_tokens == (
+        ServiceToken("duet", "read", CLIENT_A),
+        ServiceToken("robot", "write", CLIENT_B),
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        f"duet:admin:{CLIENT_A}",  # scope
+        f"duet:read{CLIENT_A}",  # missing field
+        f"duet:read:{CLIENT_A}:secret",  # extra field (no client secrets here)
+        f"duet:read:{CLIENT_A},,robot:write:{CLIENT_B}",  # empty entry
+        f"mcp:read:{CLIENT_A}",  # reserved source name
+        f"Duet:read:{CLIENT_A}",  # name charset
+        "duet:read:",  # empty client id
+        "duet:read:has space.access",  # client id charset
+        "duet:read:" + "a" * 129,  # client id length
+        f"duet:read:{CLIENT_A},robot:write:{CLIENT_A}",  # one client id, two identities
+    ],
+)
+def test_malformed_mcp_service_tokens_rejected(tmp_path, value):
+    env = {**CF_ENV, "CF_MCP_AUD": "mcp-aud-tag", "MCP_SERVICE_TOKENS": value}
+    with pytest.raises(ConfigError, match="MCP_SERVICE_TOKENS"):
+        load_config(write_config(tmp_path, minimal()), env=env)
+
+
+def test_mcp_service_tokens_need_cf_mcp_aud(tmp_path):
+    env = {**CF_ENV, "MCP_SERVICE_TOKENS": f"duet:read:{CLIENT_A}"}
+    with pytest.raises(ConfigError, match="CF_MCP_AUD"):
+        load_config(write_config(tmp_path, minimal()), env=env)
+
+
+def test_mcp_is_a_reserved_token_name(tmp_path):
+    with pytest.raises(ConfigError, match="reserved"):
+        load_config(write_config(tmp_path, minimal()), env={"MCP_TOKENS": f"mcp:write:{SECRET_A}"})
 
 
 def test_mcp_tokens_parse(tmp_path):
