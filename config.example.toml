@@ -12,10 +12,13 @@ currency = "USD"           # three-letter code the budget is shown in (amounts a
 
 # Exactly the people who may log in. Aliases are other addresses each person sends or forwards
 # from; they are used to recognise senders, never for login.
+# mcp_scope: what the organizer may do on /mcp after signing in through Access (Managed OAuth,
+# only when CF_MCP_AUD is set): "write", "read", or "none" (the default, no access).
 [[organizers]]
 email = "organizer-a@example.com"
 display_name = "Organizer A"
 aliases = []
+mcp_scope = "write"
 
 [[organizers]]
 email = "organizer-b@example.com"

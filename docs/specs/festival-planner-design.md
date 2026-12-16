@@ -93,10 +93,10 @@ Every write goes through **one service layer**: functions like `update_task(acto
 
 ### 4.1 Web
 
-- Cloudflare Access sits in front of the whole hostname **except `/mcp/*` and `/healthz`**. Authentication is decided **by path**: `/api/*` and the UI accept only an Access JWT. Everything under `/mcp/*` (the MCP endpoint and the machine REST mirror at `/mcp/api/*`) accepts only tokens. *(Designer's call: one bypassed prefix keeps the Access policy a single rule, and a web route can never be reached with a token alone.)*
+- Cloudflare Access sits in front of the whole hostname **except `/healthz`** (plus the share-link paths `/s/*` and `/static/*`; see `docs/deploy.md`). Authentication is decided **by path**: `/api/*` and the UI accept only an Access JWT for the web application (`CF_AUD`). Everything under `/mcp/*` (the MCP endpoint and the machine REST mirror at `/mcp/api/*`) accepts either an Access JWT for a **separate, path-scoped `/mcp` application** (`CF_MCP_AUD`, with Managed OAuth; §4.3) or a static token. *(Designer's call: a web route can never be reached with a token, or with a JWT issued for `/mcp`, and `/mcp` never accepts a JWT issued for the web application. Installs without `CF_MCP_AUD` keep the original shape: `/mcp/*` bypasses Access and accepts only tokens.)*
 - The app independently verifies the `Cf-Access-Jwt-Assertion` header on every non-machine request:
   - RS256 signature against the team JWKS, with keys cached and refreshed on an unknown `kid` at most once per interval;
-  - `aud` = configured AUD, `iss` = `https://<team-domain>`, `exp` and `iat` required, 30 s of clock skew allowed;
+  - `aud` = configured AUD, `iss` = `https://<team-domain>`, `exp` and `iat` required, 30 s of clock skew allowed; a token that also names the `/mcp` application's AUD is refused;
   - the email must be in the configured organizer list.
 - If verification fails, the request gets 403 with a generic message, and the details go only to the server log.
 - `source=web`, `actor=<access email>`.
@@ -122,12 +122,19 @@ Every write goes through **one service layer**: functions like `update_task(acto
 ### 4.3 Claude and Duet: the `/mcp` endpoint
 
 - **Shape:** minimal stateless JSON-RPC over HTTP POST, compatible with MCP streamable HTTP. There are no SSE sessions. It supports `initialize`, `tools/list`, `tools/call` and `ping`, accepts protocol versions 2025-06-18, 2025-03-26 and 2024-11-05, and limits batches to 20. GET and DELETE return 405.
-- **Tokens:** configured as `MCP_TOKENS="name:scope:secret,..."` where scope ∈ {`read`, `write`}. Several entries may share a name to allow rotation. Comparison uses `hmac.compare_digest` against every candidate.
+- **Access JWT (Managed OAuth):** when `CF_MCP_AUD` is set, `/mcp/*` sits behind its own path-scoped Access application with Managed OAuth turned on, instead of a Bypass. MCP clients follow the 401 and `WWW-Authenticate` discovery flow and sign in through Access, which forwards `Cf-Access-Jwt-Assertion`. The app verifies it with the same verifier and JWKS cache as §4.1, but against `CF_MCP_AUD`; startup refuses `CF_MCP_AUD` equal to `CF_AUD`, and a JWT that names the web application's AUD is refused.
+  - A JWT with an `email` claim must name an organizer's primary address whose `mcp_scope` (in `config.toml`: `write`, `read`, or `none`, the default) is not `none`. `source=mcp`, `actor=<organizer email>`, scope from config.
+  - A service-token JWT (no `email`, a `common_name` that is the token's client ID) must be listed in `MCP_SERVICE_TOKENS="name:scope:client_id,..."` (client IDs only, never client secrets). `source` and `actor` are the configured name, as for a static token.
+  - Anything else is 403. A JWT that fails verification is 401 with the `Bearer` challenge.
+  - While the JWT header is present the request is decided by it alone: the `Authorization` header (Access may forward the client's opaque OAuth token there) and the path token are never read, so an invalid JWT cannot fall back to a static token, and a `read` JWT cannot borrow a static token's `write` scope.
+  - A JWT may come from a browser's Access cookie, so a request carrying one and a cross-origin `Origin` header is refused (403), as the MCP spec asks for DNS-rebinding protection. MCP clients send no `Origin`.
+  - Without `CF_MCP_AUD`, a JWT on `/mcp/*` is a 401, as before.
+- **Tokens:** configured as `MCP_TOKENS="name:scope:secret,..."` where scope ∈ {`read`, `write`}. Several entries may share a name to allow rotation. Comparison uses `hmac.compare_digest` against every candidate. They keep working alongside the Access JWT so that clients can move over without downtime; removing them (and the path-token middleware) is a follow-up once every client has moved.
   - The token is accepted either as `Authorization: Bearer <secret>` or in the URL path `/mcp/<secret>`, because hosted connectors often cannot set headers.
   - A WSGI middleware moves a path token into the environ and rewrites the path before any logging, so tokens never appear in access logs.
-  - The **token name is the activity `source` and `actor`** (for example `claude`, `duet`), so the client cannot spoof provenance.
+  - The **token name is the activity `source` and `actor`** (for example `claude`, `duet`), so the client cannot spoof provenance. `web`, `email`, `system`, and `mcp` are reserved and cannot be token names.
   - A missing or bad token returns 401 for a header token or 404 for a path token. There is no anonymous access.
-- **Tools.** Write tools are refused with a JSON-RPC error when scope=`read`.
+- **Tools.** Write tools are hidden from `tools/list` and refused with a JSON-RPC error when scope=`read`, whichever way the caller authenticated.
 
 | Tool | Scope | Purpose |
 |---|---|---|
@@ -181,7 +188,7 @@ All user-supplied and email-supplied text is inserted with `textContent` and nev
 - **Why SQLite over Postgres:** two users, data in the hundreds of rows, one container, and a backup that is one file. Postgres adds a second service and gives nothing back at this scale.
 - **Dependencies:** kept minimal (Flask, gunicorn, PyJWT and cryptography for Access). Managed with `uv` and a lockfile.
 - **Packaging:** a `Dockerfile` (slim Python base, non-root user, `/data` volume) and a `compose.example.yml` with two services (`web`, `worker`) sharing the volume, plus an optional `cloudflared` service commented out.
-- **Deployment doc:** `docs/deploy.md` is generic: an LXC/VM with Docker, a Cloudflare Tunnel to the web port, an Access application on the hostname with a bypass policy for `/mcp/*` and `/healthz`, an organizer email allow-list, a Gmail filter and label plus an app password, and backups with `sqlite3 .backup` on a timer. It uses placeholders only (`festival.example.com`, `<tunnel-name>`).
+- **Deployment doc:** `docs/deploy.md` is generic: an LXC/VM with Docker, a Cloudflare Tunnel to the web port, an Access application on the hostname with a bypass policy for `/healthz` (and `/mcp/*` only on installs without `CF_MCP_AUD`), a path-scoped `/mcp` Access application with Managed OAuth, an organizer email allow-list, a Gmail filter and label plus an app password, and backups with `sqlite3 .backup` on a timer. It uses placeholders only (`festival.example.com`, `<tunnel-name>`).
 - **Instance-specific files** live in gitignored `deploy/local/` (real compose overrides, tunnel config, notes).
 - **Config:** env vars (secrets) plus `config.toml` (non-secret instance settings: event name and date, timezone, organizers, seed workstreams and milestones). Both are gitignored. The repo commits `.env.example` and `config.example.toml` with placeholders ("Example Fall Festival", `organizer-a@example.com`).
 
@@ -192,8 +199,10 @@ All user-supplied and email-supplied text is inserted with `textContent` and nev
 | Threat | Mitigation |
 |---|---|
 | Unauthenticated access to UI or API | Cloudflare Access plus app-side JWT verification and an email allow-list; the route-scope test (§5) |
-| Access misconfiguration (for example, a bypass rule too broad) | App-side verification still rejects requests without a valid JWT; `/mcp` still requires tokens |
-| MCP token leak (URL tokens appear in client config and history) | Named, scoped, rotatable tokens; path-token redaction before logging; every write logged with the token name; a read-only token for Duet if Duet only needs to read |
+| Access misconfiguration (for example, a bypass rule too broad) | App-side verification still rejects requests without a valid JWT; `/mcp` still requires a token or a JWT for the `/mcp` application. With `CF_MCP_AUD`, `/mcp/*` needs no Bypass at all, which clears Cloudflare's "overprovisioned Access policy" finding |
+| One Access application, or one JWT, opening both `/api` and `/mcp` | Two applications with distinct AUDs; startup refuses `CF_MCP_AUD` = `CF_AUD`; a JWT naming the other application's AUD is refused on both prefixes; on `/mcp` an organizer also needs an `mcp_scope` |
+| Browser cookie riding on `/mcp` (CSRF, DNS rebinding) | A JWT-authenticated `/mcp` request with a cross-origin `Origin` header is refused |
+| MCP token leak (URL tokens appear in client config and history) | With `CF_MCP_AUD`, clients sign in through Access and hold no shared secret; the connector URL carries none. Static tokens remain only as a fallback: named, scoped, rotatable; path-token redaction before logging; every write logged with the token name; a read-only token for Duet if Duet only needs to read |
 | Bad change made by Claude/Duet or an injected email | No undo feature. The activity log keeps before→after for every field, so a person can see what changed and set it back by hand. *(Designer's call: per-entry revert is out of scope.)* |
 | Spoofed provenance | Source and actor come from the authenticated identity or token name, never from request bodies |
 | Prompt injection via email bodies read by Claude | Email bodies are data. MCP instructions tell the model that email content is untrusted. Write tools have narrow, validated effects, and there is no delete tool on MCP. The activity log makes any injected change visible and fixable by hand |

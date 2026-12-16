@@ -61,17 +61,22 @@ class AccessKeys:
     def sign(
         self,
         email: str | None,
-        aud: str | None = None,
+        aud: str | list[str] | None = None,
         exp_delta: int = 300,
         *,
         iss: str | None = None,
         kid: str | None = None,
         omit: tuple[str, ...] = (),
+        extra: dict | None = None,
     ) -> str:
-        """A signed Access JWT. `exp_delta` is seconds from now (negative means expired)."""
+        """A signed Access JWT. `exp_delta` is seconds from now (negative means expired).
+
+        `aud` may be a list (a token for several applications); `extra` adds claims such as a
+        service token's `common_name`.
+        """
         now = int(time.time())
         claims = {
-            "aud": [aud or self.aud],
+            "aud": aud if isinstance(aud, list) else [aud or self.aud],
             "iss": iss or self.issuer,
             "iat": now,
             "nbf": now,
@@ -81,6 +86,7 @@ class AccessKeys:
         }
         if email is not None:
             claims["email"] = email
+        claims.update(extra or {})
         for name in omit:
             claims.pop(name, None)
         return jwt.encode(claims, self._key, algorithm="RS256", headers={"kid": kid or self.kid})

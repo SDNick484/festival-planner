@@ -4,9 +4,17 @@
   independently of Access: RS256 against the team JWKS, `aud`, `iss`, `exp` and `iat`, and the
   email must be a configured organizer's primary address. Writes also need a same-origin
   `Origin` header (CSRF).
-* Machine routes (`/mcp/*`, `@requires("read")` / `@requires("write")`) accept only a named,
-  scoped token from `MCP_TOKENS`, as `Authorization: Bearer` or as a path token that Task 18's
+* Machine routes (`/mcp/*`, `@requires("read")` / `@requires("write")`) accept a named, scoped
+  token from `MCP_TOKENS`, as `Authorization: Bearer` or as a path token that Task 18's
   middleware moves into `environ[PATH_TOKEN_ENVIRON]`.
+* When `CF_MCP_AUD` is set, machine routes also accept the Access JWT that a separate,
+  path-scoped `/mcp` Access application (Managed OAuth, or a Service Auth policy) forwards. It is
+  verified like the web JWT but against `CF_MCP_AUD`. An organizer's email gets
+  `Actor("mcp", email)` and that organizer's `mcp_scope`; a service token's `common_name` (its
+  client ID) gets the name and scope `MCP_SERVICE_TOKENS` maps it to. While that header is
+  present the request is decided by the JWT alone: the `Authorization` header (which may carry
+  the client's opaque OAuth token) and the path token are never read, and a JWT that fails is a
+  401. A JWT that also names the other application's AUD is refused on either kind of route.
 * Share routes (`/s/*`, `@requires("share")`, Task 24) are reached without Access. The link's
   token arrives in the path; `ShareTokenMiddleware` (api/share.py) moves it into
   `environ[SHARE_TOKEN_ENVIRON]` before anything logs the path. An unknown, expired or revoked
@@ -14,8 +22,8 @@
 * Presenting the other kind of credential is a 401. Failures return a generic body; the reason
   goes only to the server log, and tokens and JWTs are never logged.
 
-`g.actor` is set from the authenticated identity only: `Actor("web", email)` or
-`Actor(token.name, token.name)`.
+`g.actor` is set from the authenticated identity only: `Actor("web", email)`,
+`Actor("mcp", email)` or `Actor(token.name, token.name)`.
 """
 
 from __future__ import annotations
@@ -39,7 +47,7 @@ from festival_planner.db import get_db
 from festival_planner.service import Actor, share
 
 if TYPE_CHECKING:
-    from festival_planner.config import Config, Token
+    from festival_planner.config import Config, Organizer, Token
 
 AuthKind = Literal["web", "read", "write", "share"]
 KINDS: tuple[str, ...] = get_args(AuthKind)
@@ -152,9 +160,14 @@ class JwksCache:
 _jwks_cache = JwksCache()
 
 
-def verify_access_jwt(token: str, cfg: Config) -> str:
-    """Verify a Cloudflare Access JWT and return its email, lowercased. Raises `AuthError`."""
-    team, aud = cfg.cf_team_domain, cfg.cf_aud
+def _verify_access_claims(token: str, cfg: Config, aud: str | None, other_aud: str | None) -> dict:
+    """Verify a Cloudflare Access JWT for the application `aud` and return its claims.
+
+    RS256 against the team JWKS, `aud`, `iss`, `exp` and `iat`. A token that also names
+    `other_aud` (the app's other Access application) is refused, so that no one token can open
+    both `/api` and `/mcp`. Raises `AuthError`.
+    """
+    team = cfg.cf_team_domain
     if not team or not aud:
         raise AuthError("Cloudflare Access is not configured")
     try:
@@ -179,10 +192,25 @@ def verify_access_jwt(token: str, cfg: Config) -> str:
         )
     except jwt.PyJWTError as exc:
         raise AuthError(f"JWT rejected: {exc}") from None
+    if other_aud:
+        audiences = claims["aud"] if isinstance(claims["aud"], list) else [claims["aud"]]
+        if other_aud in audiences:
+            raise AuthError("JWT is also for the other Access application")
+    return claims
+
+
+def verify_access_jwt(token: str, cfg: Config) -> str:
+    """Verify a web Access JWT (`CF_AUD`) and return its email, lowercased. Raises `AuthError`."""
+    claims = _verify_access_claims(token, cfg, cfg.cf_aud, cfg.cf_mcp_aud)
     email = claims.get("email")
     if not isinstance(email, str) or not email.strip():
         raise AuthError("JWT has no email claim")
     return email.strip().lower()
+
+
+def verify_mcp_jwt(token: str, cfg: Config) -> dict:
+    """Verify an `/mcp` Access JWT (`CF_MCP_AUD`) and return its claims. Raises `AuthError`."""
+    return _verify_access_claims(token, cfg, cfg.cf_mcp_aud, cfg.cf_aud)
 
 
 # --- tokens --------------------------------------------------------------------------------
@@ -255,22 +283,73 @@ def _authenticate_web() -> Response | None:
         except AuthError as exc:
             log.warning("auth: Access JWT rejected on %s: %s", request.endpoint, exc)
             return _deny(403)
-    organizer = next((o.email for o in cfg.organizers if o.email == email), None)
+    organizer = _find_organizer(email, cfg)
     if organizer is None:
         log.warning("auth: %s is not an organizer's primary email", email)
         return _deny(403)
     if request.method in WRITE_METHODS and not _same_origin():
         log.warning("auth: cross-origin or missing Origin on %s %s", request.method, email)
         return _deny(403)
-    g.actor = Actor("web", organizer)
+    g.actor = Actor("web", organizer.email)
     return None
 
 
-def _authenticate_token(kind: str) -> Response | None:
-    if request.headers.get(JWT_HEADER) is not None:
+def _find_organizer(email: str, cfg: Config) -> Organizer | None:
+    """The organizer whose primary address is `email` (already lowercased). Aliases never match."""
+    return next((o for o in cfg.organizers if o.email == email), None)
+
+
+def _identity_from_mcp_jwt(assertion: str, cfg: Config | None) -> tuple[Actor, str] | Response:
+    """The actor and scope for an Access JWT on a machine route, or the denial.
+
+    Decided by the JWT alone: the caller must not look at the `Authorization` header or the
+    path token afterwards, whatever this returns.
+    """
+    if cfg is None or not cfg.cf_mcp_aud:
         log.warning("auth: Access JWT presented on a token route (%s)", request.endpoint)
         return _deny(401, challenge=True)
-    cfg: Config | None = current_app.config.get("FP")
+    try:
+        claims = verify_mcp_jwt(assertion, cfg)
+    except AuthError as exc:
+        log.warning("auth: Access JWT rejected on %s: %s", request.endpoint, exc)
+        return _deny(401, challenge=True)
+    if request.headers.get("Origin") is not None and not _same_origin():
+        # The JWT may come from a browser's Access cookie: refuse a cross-site request (CSRF,
+        # DNS rebinding). MCP clients send no Origin, or this host's.
+        log.warning("auth: cross-origin request with an Access JWT on %s", request.endpoint)
+        return _deny(403)
+    email = claims.get("email")
+    if isinstance(email, str) and email.strip():
+        email = email.strip().lower()
+        organizer = _find_organizer(email, cfg)
+        if organizer is None:
+            log.warning(
+                "auth: %s on %s is not an organizer's primary email", email, request.endpoint
+            )
+            return _deny(403)
+        if organizer.mcp_scope == "none":
+            log.warning(
+                "auth: organizer %s has no mcp_scope (%s)", organizer.email, request.endpoint
+            )
+            return _deny(403)
+        return Actor("mcp", organizer.email), organizer.mcp_scope
+    common_name = claims.get("common_name")
+    if isinstance(common_name, str) and common_name:
+        service = next((t for t in cfg.mcp_service_tokens if t.client_id == common_name), None)
+        if service is None:
+            log.warning(
+                "auth: service token %s on %s is not in MCP_SERVICE_TOKENS",
+                common_name,
+                request.endpoint,
+            )
+            return _deny(403)
+        return Actor(service.name, service.name), service.scope
+    log.warning("auth: Access JWT on %s has neither an email nor a common_name", request.endpoint)
+    return _deny(403)
+
+
+def _identity_from_token(cfg: Config | None) -> tuple[Actor, str] | Response:
+    """The actor and scope for a static `MCP_TOKENS` token (header, else path), or the denial."""
     header = request.headers.get("Authorization")
     if header is not None:
         scheme, _, secret = header.strip().partition(" ")
@@ -290,11 +369,24 @@ def _authenticate_token(kind: str) -> Response | None:
             # A bad path token looks like a missing page (design §4.3).
             log.warning("auth: bad path token on %s", request.endpoint)
             return _deny(404)
-    if kind == "write" and token.scope != "write":
-        log.warning("auth: token %s lacks write scope for %s", token.name, request.endpoint)
+    return Actor(token.name, token.name), token.scope
+
+
+def _authenticate_token(kind: str) -> Response | None:
+    cfg: Config | None = current_app.config.get("FP")
+    assertion = request.headers.get(JWT_HEADER)
+    if assertion is not None:
+        identity = _identity_from_mcp_jwt(assertion, cfg)
+    else:
+        identity = _identity_from_token(cfg)
+    if isinstance(identity, Response):
+        return identity
+    actor, scope = identity
+    if kind == "write" and scope != "write":
+        log.warning("auth: %s lacks write scope for %s", actor.actor, request.endpoint)
         return _deny(403)
-    g.actor = Actor(token.name, token.name)
-    g.token_scope = token.scope  # /mcp shows a read token only the read tools
+    g.actor = actor
+    g.token_scope = scope  # /mcp shows a read identity only the read tools
     return None
 
 
@@ -315,7 +407,8 @@ def requires(kind: AuthKind) -> Callable[[Callable[..., Any]], Callable[..., Any
     """Declare and enforce a route's auth. Sets `view._fp_auth = kind`.
 
     "web": an organizer's Access JWT (only for web routes such as `/api/*`).
-    "read" / "write": a token with that scope (only for `/mcp/*`); "read" accepts either scope.
+    "read" / "write": a token, or an `/mcp` Access JWT, with that scope (only for `/mcp/*`);
+    "read" accepts either scope.
     "share": a live share link's token (only for `/s/*`); sets `g.share_link`, not `g.actor`.
     """
     if kind not in KINDS:

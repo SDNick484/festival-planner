@@ -10,7 +10,7 @@ end). The Cloudflare, email capture, share-link and backup-restore guidance appl
 
 ```
 phone / browser --> Cloudflare Access --> Cloudflare Tunnel --> http://<host>:8000 (web)
-Claude / Duet   --> /mcp/* (Bypass, token auth in the app) ---^
+Claude / Duet   --> /mcp/* (Access Managed OAuth, or Bypass and token auth in the app) ---^
 ```
 
 ## 1. Prerequisites
@@ -41,7 +41,8 @@ python -c "import secrets;print(secrets.token_urlsafe(32))"
 ```
 
 Put them in `.env` as `MCP_TOKENS=claude:write:<secret>,duet:read:<secret>`. `.env` also holds
-`CF_TEAM_DOMAIN`, `CF_AUD` (section 4) and the mailbox passwords. Do not set `DEV_AUTH_EMAIL` or
+`CF_TEAM_DOMAIN`, `CF_AUD`, the optional `CF_MCP_AUD` and `MCP_SERVICE_TOKENS` (section 4), and the
+mailbox passwords. Do not set `DEV_AUTH_EMAIL` or
 `FLASK_ENV` in production: the app refuses to start with `DEV_AUTH_EMAIL` outside development.
 
 ## 3. Run
@@ -84,8 +85,6 @@ successful poll, `null` before the first). Stopping it (`docker compose stop wor
    an **Allow** policy listing exactly the two organizer email addresses.
 3. **Bypass policy.** Add a second policy, action **Bypass**, for these paths, ordered above the
    Allow policy (or as separate path-scoped applications):
-   - `/mcp/*`: machine clients (Claude, Duet) cannot sign in through Access. The app authenticates
-     them itself with the bearer or path tokens in `MCP_TOKENS`, and rejects everything else.
    - `/healthz`: uptime checks and the container health probe.
    - `/s/*`: volunteer share links (section 9). Volunteers have no Access identity; the link's
      own token is the credential, checked by the app.
@@ -93,8 +92,48 @@ successful poll, `null` before the first). Stopping it (`docker compose stop wor
      styles and icons (the same files as in this repository) and hold no event data.
 
    Do not bypass anything else: `/api/*` and the web pages accept only an Access identity.
-4. **AUD tag.** Open the Access application, copy its **Application Audience (AUD) tag**, and set
-   `CF_AUD` in `.env`. Set `CF_TEAM_DOMAIN` to your Zero Trust team domain (a bare host name such as
+4. **The `/mcp` application (Managed OAuth).** Claude reaches `/mcp/*` through a second,
+   path-scoped Access application, so that no Bypass is needed there:
+   - Create a self-hosted Access application for `festival.example.com/mcp`, separate from the one
+     in step 2.
+   - Give it an **Allow** policy for the organizers who will use Claude.
+   - Turn on **Managed OAuth**: Zero Trust > Access controls > Applications > the `/mcp`
+     application > Edit > Advanced settings > Managed OAuth. Access then acts as the OAuth
+     server: an MCP client that gets a 401 follows the discovery flow, the organizer signs in
+     through Access, and Access forwards a signed `Cf-Access-Jwt-Assertion` to the app.
+   - Optional: a **Service Auth** policy for a client that cannot do OAuth (Duet, perhaps). Map
+     each service token's **client ID** to a name and scope in `MCP_SERVICE_TOKENS`, as
+     `name:scope:client_id` (for example `duet:read:<client-id>.access`). Never put the client
+     secret in the app's settings: Access checks it.
+   - Copy this application's AUD tag into `CF_MCP_AUD`. It must differ from `CF_AUD` (the app
+     refuses to start otherwise), so that a browser session for the web app never opens `/mcp`.
+   - In `config.toml`, set `mcp_scope = "write"` or `mcp_scope = "read"` on each `[[organizers]]`
+     entry that may use `/mcp`. The default, `"none"`, refuses that organizer on `/mcp`.
+
+   The app verifies that JWT itself, against `CF_MCP_AUD`, and records each change with source
+   `mcp` and the organizer's address. A `read` organizer sees only the read tools. While a JWT is
+   present, the app ignores the `Authorization` header and the path token, and a JWT that fails
+   verification (including one issued for the web application) is refused. Static tokens in
+   `MCP_TOKENS` keep working for requests without a JWT; once Access covers `/mcp` with no
+   Bypass, those are only requests that reach the app without going through Access.
+
+   **Fallback (no `CF_MCP_AUD`).** Without the `/mcp` application, add `/mcp/*` to the Bypass
+   policy in step 3 instead. Machine clients then cannot sign in through Access, and the app
+   authenticates them itself with the bearer or path tokens in `MCP_TOKENS`, rejecting everything
+   else (an Access JWT on `/mcp/*` is a 401 while `CF_MCP_AUD` is unset). Cloudflare's security
+   insights flag such a Bypass as an overprovisioned policy.
+
+   **Switching an existing install from the Bypass.** Deploy the new build first (nothing changes
+   while `CF_MCP_AUD` is unset). Add the Allow policy and Managed OAuth to the `/mcp`
+   application while the Bypass is still in place, set `CF_MCP_AUD` and the organizers'
+   `mcp_scope`, and restart. Then remove the Bypass from that application (if it is a reusable
+   policy, detach it from this application only), check that
+   `curl -si https://festival.example.com/mcp -X POST` gets a 401 with a `WWW-Authenticate`
+   header, and reconnect each client with the plain `/mcp` URL (README, "Claude and Duet"). If a
+   client cannot complete the sign-in, put the Bypass back: the static tokens still work.
+5. **AUD tags.** Open the Access application from step 2, copy its **Application Audience (AUD)
+   tag**, and set `CF_AUD` in `.env` (and `CF_MCP_AUD` from step 4, if you use it). Set
+   `CF_TEAM_DOMAIN` to your Zero Trust team domain (a bare host name such as
    `<team>.cloudflareaccess.com`). Restart with `docker compose up -d` (on Alpine, put them in
    `/etc/conf.d/festival-planner` and `rc-service festival-planner-web restart`).
 
@@ -178,7 +217,7 @@ and serves `/healthz` under musl.
 ```
 phone / browser --> Cloudflare Access --> Cloudflare Tunnel --> cloudflared (same host)
                                                                       |
-Claude / Duet   --> /mcp/* (Bypass, token auth in the app) ---> http://127.0.0.1:8000 (web)
+Claude / Duet   --> /mcp/* (Managed OAuth, or Bypass) ------> http://127.0.0.1:8000 (web)
 ```
 
 ### Prerequisites
@@ -245,7 +284,8 @@ Edit `config.toml` as in section 2 (event, organizers, seeds, mailbox host and u
 example's relative `data` would be inside the root-owned install root (`check.sh` refuses it).
 
 Secrets go in `/etc/conf.d/festival-planner`, the same variables as `.env.example`: `CF_TEAM_DOMAIN`,
-`CF_AUD` (section 4), `MCP_TOKENS`, `IMAP_PASSWORD`, `SMTP_PASSWORD`. Generate each machine token
+`CF_AUD`, `MCP_TOKENS`, `IMAP_PASSWORD`, `SMTP_PASSWORD`, and the optional `CF_MCP_AUD` and
+`MCP_SERVICE_TOKENS` (section 4). Generate each machine token
 as in section 2. The file is read by the shell: keep every value in single quotes. Keep it root-owned
 with mode 600 (`install.sh` re-applies that), and do not set `DEV_AUTH_EMAIL` or `FLASK_ENV`.
 
@@ -293,8 +333,8 @@ festival-planner-worker status` tells you only that the process is up.
 ### cloudflared as a native service
 
 Run the tunnel connector on the same host and point the tunnel's public hostname
-(`festival.example.com`) at `http://127.0.0.1:8000`; then set up Access and its Bypass policy as in
-section 4. Alpine's stable repositories do not package `cloudflared` (the `testing` repository does,
+(`festival.example.com`) at `http://127.0.0.1:8000`; then set up Access, its Bypass policy, and the
+`/mcp` application as in section 4. Alpine's stable repositories do not package `cloudflared` (the `testing` repository does,
 if you accept packages from there), so use the official static release binary, which runs on musl:
 
 ```sh

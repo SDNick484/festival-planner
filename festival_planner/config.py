@@ -21,13 +21,17 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 DEFAULT_CONFIG_PATH = "config.toml"
 MIN_TOKEN_SECRET_LENGTH = 24
 TOKEN_SCOPES = ("read", "write")
+MCP_SCOPES = ("none", *TOKEN_SCOPES)  # an organizer's scope on /mcp through Access OAuth
 # Activity sources that are not token names (Global Constraints): a token may not impersonate them.
-RESERVED_TOKEN_NAMES = frozenset({"web", "email", "system"})
+# `mcp` is the source of a change an organizer makes on /mcp through Access OAuth.
+RESERVED_TOKEN_NAMES = frozenset({"web", "email", "system", "mcp"})
 
 _TOKEN_NAME_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 _EMAIL_RE = re.compile(r"[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+")
 _CURRENCY_RE = re.compile(r"[A-Za-z]{3}")
 _HOST_RE = re.compile(r"[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?")
+# An Access service token's client ID, such as `<32 hex digits>.access`.
+_CLIENT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 
 class ConfigError(Exception):
@@ -39,6 +43,8 @@ class Organizer:
     email: str
     display_name: str
     aliases: tuple[str, ...]
+    # What this organizer may do on /mcp when signed in through Access OAuth (CF_MCP_AUD).
+    mcp_scope: Literal["none", "read", "write"] = "none"
 
 
 @dataclass(frozen=True)
@@ -53,6 +59,16 @@ class Token:
 
 
 @dataclass(frozen=True)
+class ServiceToken:
+    """An Access service token allowed on /mcp: its client ID (not a secret) mapped to a name
+    and scope. The client secret is checked by Access and never configured here."""
+
+    name: str
+    scope: Literal["read", "write"]
+    client_id: str
+
+
+@dataclass(frozen=True)
 class Config:
     event_name: str
     event_date: date
@@ -63,6 +79,8 @@ class Config:
     data_dir: Path
     cf_team_domain: str | None = None
     cf_aud: str | None = None
+    cf_mcp_aud: str | None = None  # AUD tag of the path-scoped /mcp Access application
+    mcp_service_tokens: tuple[ServiceToken, ...] = ()
     dev_auth_email: str | None = None
     mcp_tokens: tuple[Token, ...] = ()
     waiting_stale_days: int = 5
@@ -204,7 +222,7 @@ def _parse_organizers(data: Mapping[str, Any]) -> tuple[Organizer, ...]:
     organizers = []
     for i, item in enumerate(raw, start=1):
         where = f"organizers[{i}]"
-        _no_unknown(item, {"email", "display_name", "aliases"}, where)
+        _no_unknown(item, {"email", "display_name", "aliases", "mcp_scope"}, where)
         email = _email(item.get("email"), f"{where}.email")
         display_name = _str(item, "display_name", where, required=True)
         raw_aliases = item.get("aliases", [])
@@ -219,7 +237,17 @@ def _parse_organizers(data: Mapping[str, Any]) -> tuple[Organizer, ...]:
                     f"address used more than once: {address} ({seen[address]}, {where})"
                 )
             seen[address] = where
-        organizers.append(Organizer(email, cast(str, display_name), aliases))
+        mcp_scope = _str(item, "mcp_scope", where) or "none"
+        if mcp_scope not in MCP_SCOPES:
+            raise ConfigError(f"{where}.mcp_scope must be none, read or write")
+        organizers.append(
+            Organizer(
+                email,
+                cast(str, display_name),
+                aliases,
+                cast(Literal["none", "read", "write"], mcp_scope),
+            )
+        )
     return tuple(organizers)
 
 
@@ -251,6 +279,16 @@ def _parse_seed(data: Mapping[str, Any]) -> tuple[tuple[str, ...], tuple[tuple[s
     return names, tuple(milestones)
 
 
+def _check_name_and_scope(name: str, scope: str, where: str) -> None:
+    """The name and scope rules shared by MCP_TOKENS and MCP_SERVICE_TOKENS."""
+    if not _TOKEN_NAME_RE.fullmatch(name):
+        raise ConfigError(f"{where}: name must be lowercase letters, digits, - or _ (max 32)")
+    if name in RESERVED_TOKEN_NAMES:
+        raise ConfigError(f"{where}: name {name!r} is reserved")
+    if scope not in TOKEN_SCOPES:
+        raise ConfigError(f"{where}: scope must be read or write")
+
+
 def parse_mcp_tokens(raw: str | None) -> tuple[Token, ...]:
     """Parse ``name:scope:secret,...``. Several entries may share a name (rotation)."""
     if raw is None or not raw.strip():
@@ -262,12 +300,7 @@ def parse_mcp_tokens(raw: str | None) -> tuple[Token, ...]:
         if len(parts) != 3:
             raise ConfigError(f"{where} must look like name:scope:secret")
         name, scope, secret = parts
-        if not _TOKEN_NAME_RE.fullmatch(name):
-            raise ConfigError(f"{where}: name must be lowercase letters, digits, - or _ (max 32)")
-        if name in RESERVED_TOKEN_NAMES:
-            raise ConfigError(f"{where}: name {name!r} is reserved")
-        if scope not in TOKEN_SCOPES:
-            raise ConfigError(f"{where}: scope must be read or write")
+        _check_name_and_scope(name, scope, where)
         if len(secret) < MIN_TOKEN_SECRET_LENGTH:
             raise ConfigError(
                 f"{where}: secret must be at least {MIN_TOKEN_SECRET_LENGTH} characters"
@@ -278,6 +311,32 @@ def parse_mcp_tokens(raw: str | None) -> tuple[Token, ...]:
     if len({t.secret for t in tokens}) != len(tokens):
         # One secret must identify one (name, scope), or the activity source would be ambiguous.
         raise ConfigError("MCP_TOKENS contains a secret used more than once")
+    return tuple(tokens)
+
+
+def parse_mcp_service_tokens(raw: str | None) -> tuple[ServiceToken, ...]:
+    """Parse ``name:scope:client_id,...``: Access service tokens allowed on /mcp.
+
+    Only client IDs, which are not secrets. Several entries may share a name (rotation), but a
+    client ID may appear only once, so that it names exactly one identity.
+    """
+    if raw is None or not raw.strip():
+        return ()
+    tokens: list[ServiceToken] = []
+    for i, entry in enumerate(raw.split(","), start=1):
+        where = f"MCP_SERVICE_TOKENS entry {i}"
+        parts = entry.strip().split(":")
+        if len(parts) != 3:
+            raise ConfigError(f"{where} must look like name:scope:client_id")
+        name, scope, client_id = parts
+        _check_name_and_scope(name, scope, where)
+        if not _CLIENT_ID_RE.fullmatch(client_id):
+            raise ConfigError(
+                f"{where}: client_id must be letters, digits, '.', '-' or '_' (max 128)"
+            )
+        tokens.append(ServiceToken(name, cast(Literal["read", "write"], scope), client_id))
+    if len({t.client_id for t in tokens}) != len(tokens):
+        raise ConfigError("MCP_SERVICE_TOKENS contains a client_id used more than once")
     return tuple(tokens)
 
 
@@ -353,6 +412,18 @@ def load_config(path: Path | None = None, env: Mapping[str, str] = os.environ) -
         _host(cf_team_domain, "CF_TEAM_DOMAIN")
     if (cf_team_domain is None) != (cf_aud is None):
         raise ConfigError("CF_TEAM_DOMAIN and CF_AUD must be set together")
+    cf_mcp_aud = _env(env, "CF_MCP_AUD")
+    if cf_mcp_aud is not None:
+        if cf_team_domain is None:
+            raise ConfigError("CF_MCP_AUD needs CF_TEAM_DOMAIN (and CF_AUD) to be set")
+        if cf_mcp_aud.casefold() == cast(str, cf_aud).casefold():
+            # One application for both would let a web session unlock /mcp, and the reverse.
+            raise ConfigError("CF_MCP_AUD must be the AUD of a separate /mcp Access application")
+    mcp_service_tokens = parse_mcp_service_tokens(_env(env, "MCP_SERVICE_TOKENS"))
+    if mcp_service_tokens and cf_mcp_aud is None:
+        raise ConfigError(
+            "MCP_SERVICE_TOKENS needs CF_MCP_AUD: service tokens reach /mcp only through Access"
+        )
 
     dev_auth_email = _env(env, "DEV_AUTH_EMAIL")
     if dev_auth_email is not None:
@@ -372,6 +443,8 @@ def load_config(path: Path | None = None, env: Mapping[str, str] = os.environ) -
         data_dir=data_dir,
         cf_team_domain=cf_team_domain,
         cf_aud=cf_aud,
+        cf_mcp_aud=cf_mcp_aud,
+        mcp_service_tokens=mcp_service_tokens,
         dev_auth_email=dev_auth_email,
         mcp_tokens=parse_mcp_tokens(_env(env, "MCP_TOKENS")),
         waiting_stale_days=cast(int, waiting_stale_days),

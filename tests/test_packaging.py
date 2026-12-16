@@ -89,6 +89,27 @@ def test_deploy_doc_mentions_mcp_bypass():
     assert "deploy/local/" in doc
 
 
+def test_deploy_doc_describes_mcp_managed_oauth():
+    doc = _text("docs/deploy.md")
+    assert "Managed OAuth" in doc and "CF_MCP_AUD" in doc and "mcp_scope" in doc
+    assert "MCP_SERVICE_TOKENS" in doc
+    readme = _text("README.md")
+    assert "https://festival.example.com/mcp`" in readme  # the plain connector URL
+    assert "claude mcp add --transport http festival https://festival.example.com/mcp\n" in readme
+
+
+@pytest.mark.parametrize("name", [".env.example", "deploy/alpine/festival-planner.confd"])
+def test_mcp_oauth_settings_are_documented_but_off(name):
+    text = _text(name)
+    # Documented, commented out: an install without them behaves as before.
+    for key in ("CF_MCP_AUD", "MCP_SERVICE_TOKENS"):
+        assert re.search(rf"^# ?{key}=", text, flags=re.M), key
+        assert not re.search(rf"^{key}=", text, flags=re.M), key
+    entry = re.search(r"^# ?MCP_SERVICE_TOKENS='?([^'\s]+)", text, flags=re.M).group(1)
+    name_, scope, client_id = entry.split(":")  # client IDs only, never a client secret
+    assert scope in ("read", "write") and client_id.startswith("replace-with")
+
+
 def test_backup_script_rotates_and_uses_sqlite_backup():
     script = _text("scripts/backup.sh")
     assert script.startswith("#!/bin/sh")
