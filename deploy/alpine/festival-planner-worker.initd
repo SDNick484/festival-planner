@@ -1,6 +1,7 @@
 #!/sbin/openrc-run
 # Festival Planner worker: polls the capture mailbox and runs the daily jobs, supervised.
-# Install as /etc/init.d/festival-planner-worker (install.sh does this). Run exactly one worker.
+# Install as /etc/init.d/festival-planner-worker (install.sh does this, and so does ha-deploy's
+# release mode: deploy/app.toml names it). Run exactly one worker.
 # It serves no port: monitor last_email_poll in the web service's /healthz instead.
 
 description="Festival Planner worker"
@@ -14,10 +15,22 @@ if [ -r "$FP_CONF" ]; then
 	set +a
 fi
 FP_ROOT="${FP_ROOT:-/opt/festival-planner}"
+# Under ha-deploy's release mode (deploy/app.toml) the code is the release that
+# /opt/festival-planner/current points at, with its venv in venv/. It wins over an FP_ROOT line in
+# the conf.d file, which a host adopted from a plain install may still have. Without it, this is the
+# plain install: the checkout in FP_ROOT, with its venv in .venv/.
+fp_release=no
+if [ -d /opt/festival-planner/current ]; then
+	FP_ROOT=/opt/festival-planner/current
+	fp_release=yes
+fi
 
 supervisor="supervise-daemon"
 command="${FP_ROOT}/.venv/bin/python"
 command_args="-m festival_planner.worker"
+if [ "$fp_release" = yes ]; then
+	command="${FP_ROOT}/venv/bin/python"
+fi
 command_user="festival:festival"
 directory="${FP_ROOT}"
 output_log="/var/log/festival-planner/worker.log"
@@ -40,7 +53,11 @@ start_pre() {
 		return 1
 	fi
 	if [ ! -x "$command" ]; then
-		eerror "$command not found: run deploy/alpine/install.sh first"
+		if [ "$fp_release" = yes ]; then
+			eerror "$command not found: the release in $FP_ROOT is incomplete"
+		else
+			eerror "$command not found: run deploy/alpine/install.sh first"
+		fi
 		return 1
 	fi
 	# The same checks install.sh ends with: a service that cannot run as festival stops here with

@@ -132,7 +132,8 @@ jobs:
           docker exec fp-alpine sh -eu -c '
             apk add --no-cache shellcheck
             cd /opt/festival-planner
-            shellcheck -s sh deploy/alpine/install.sh deploy/alpine/check.sh scripts/backup.sh
+            shellcheck -s sh deploy/alpine/install.sh deploy/alpine/check.sh scripts/backup.sh \
+              deploy/release/build.sh deploy/release/backup.sh deploy/release/rehearse.sh
             shellcheck -s sh -e SC2034 deploy/alpine/festival-planner-web.initd \
               deploy/alpine/festival-planner-worker.initd
           '
@@ -229,3 +230,22 @@ jobs:
             uv sync --frozen
             uv run --frozen pytest -q --ignore=tests/ui
           '
+
+  # ha-deploy's release mode (deploy/app.toml), rehearsed with the real deployer at a pinned commit,
+  # in the same Alpine image as the alpine job: a plain install, then an adopt, a deploy, a deploy
+  # that cannot start and is rolled back by the deployer, and a run without the old checkout
+  # (deploy/release/rehearse.sh). The deployer only deploys commits whose checks passed, and the
+  # registry's checks= names this job, so it keeps a broken build or init script off the host.
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # The same image as the alpine job, pinned by the same digest.
+      ALPINE_IMAGE: alpine@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rehearse adopt, deploy, and rollback
+        # --init: a real PID 1 that reaps processes, as in the alpine job.
+        run: docker run --rm --init -v "$GITHUB_WORKSPACE:/src:ro" "$ALPINE_IMAGE" sh /src/deploy/release/rehearse.sh

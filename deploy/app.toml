@@ -1,0 +1,54 @@
+# What ha-deploy's release mode needs to deploy this repo on every green merge to main
+# (https://github.com/SDNick484/ha-deploy, docs/contract.md, schema 1). Nothing here is host
+# specific: the health URL (the web service's FP_WEB_BIND) and the pins this file must stay inside
+# are in the deploy host's own registry. deploy/release/rehearse.sh (the CI `release` job) runs a
+# real adopt, deploy, and rollback with it; tests/test_manifest.py checks it offline.
+schema = 1
+service_user = "festival"
+# In start order: the web service applies migrations and the first-run seed (gunicorn --preload),
+# and the worker starts after it.
+services = ["festival-planner-web", "festival-planner-worker"]
+# python3 runs the venv; uv installs the locked dependencies at build time (the build runs before
+# these are applied, so the plain install.sh has already put both on the host); tzdata for the
+# event time zone; sqlite for the sqlite3 tool the backup job uses.
+apk_packages = ["python3", "uv", "tzdata", "sqlite"]
+# The database. Settings (/etc/festival-planner/config.toml) and secrets
+# (/etc/conf.d/festival-planner) are not data: the deployer never reads or writes them.
+data_dirs = ["/var/lib/festival-planner"]
+build = ["sh", "deploy/release/build.sh"]
+# No `migrate`: the web service applies migrations when it starts.
+# A cold start answers /healthz in under a second: rehearse.sh prints it, and measured 0.6 s for
+# a first start (migrations and seed on an empty database) and 0.8 s for a restart of a release, in
+# a container on a desktop. 30 s leaves a slow, busy small host ample margin and keeps the
+# outage of a release that cannot start short (it is down until the rollback: about 40 s).
+health_timeout_s = 30
+# Changes to these alone don't change what runs, so they don't need a deploy. Exact repo paths.
+ignore_paths = [
+    ".dockerignore",
+    ".env.example",
+    ".github",
+    ".gitignore",
+    "Dockerfile",
+    "LICENSE",
+    "Makefile",
+    "README.md",
+    "compose.example.yml",
+    "deploy/alpine/festival-planner.confd",
+    "deploy/alpine/install.sh",
+    "deploy/release/rehearse.sh",
+    "docs",
+    "scripts/leak_check.py",
+    "scripts/make_icons.py",
+    "tests",
+]
+
+[init_scripts]
+festival-planner-web = "deploy/alpine/festival-planner-web.initd"
+festival-planner-worker = "deploy/alpine/festival-planner-worker.initd"
+
+# The daily SQLite backup, run from /opt/festival-planner/current as festival. It replaces the
+# crontab that install.sh --with-cron writes, which runs the old checkout's copy.
+[[cron]]
+name = "backup"
+period = "daily"
+script = "deploy/release/backup.sh"

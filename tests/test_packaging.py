@@ -448,3 +448,209 @@ def test_deploy_doc_tunnel_target_matches_each_path():
     assert "http://web:8000" in section4 or "Docker" in section4
     assert "127.0.0.1:8000" in section4 and "FP_WEB_BIND" in section4
     assert "deploy/alpine/check.sh" in doc
+
+
+# --- ha-deploy's release mode (deploy/app.toml, deploy/release/) ---------------------------------
+
+
+def _init_settings(name: str, current: Path, confd: Path) -> dict[str, str]:
+    """Load an init script's top level in sh, with /opt/festival-planner/current replaced by
+    `current`, and return what openrc-run would read from it."""
+    script = _text(f"{ALPINE}/festival-planner-{name}.initd")
+    assert "if [ -d /opt/festival-planner/current ]; then" in script, name
+    script = script.replace("/opt/festival-planner/current", str(current))
+    harness = (
+        f"FP_CONF='{confd}'\n{script}\n"
+        'printf "%s\\n" "$command" "$command_args" "$directory" "$fp_release"\n'
+    )
+    out = subprocess.run(  # noqa: S603
+        ["sh", "-eu", "-c", harness],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    return dict(zip(("command", "command_args", "directory", "fp_release"), out, strict=True))
+
+
+@pytest.mark.parametrize("name", ["web", "worker"])
+def test_init_scripts_run_the_release_when_current_exists(tmp_path, name):
+    # An adopted host's conf.d may still name the old checkout: current wins over it.
+    confd = tmp_path / "festival-planner"
+    confd.write_text("FP_ROOT='/srv/old-checkout'\nFP_WEB_BIND='192.0.2.10:8000'\n")
+    current = tmp_path / "current"
+    current.mkdir()
+    settings = _init_settings(name, current, confd)
+    assert settings["fp_release"] == "yes"
+    assert settings["directory"] == str(current)
+    assert settings["command"] == f"{current}/venv/bin/python"
+    if name == "web":
+        # The same arguments as the plain install, through `python -m gunicorn`.
+        assert settings["command_args"] == (
+            "-m gunicorn -w 2 -b 192.0.2.10:8000 --preload --no-control-socket "
+            "festival_planner.wsgi:app"
+        )
+    else:
+        assert settings["command_args"] == "-m festival_planner.worker"
+
+
+@pytest.mark.parametrize("name", ["web", "worker"])
+def test_init_scripts_run_the_plain_install_without_current(tmp_path, name):
+    confd = tmp_path / "festival-planner"
+    confd.write_text("FP_ROOT='/srv/checkout'\n")
+    settings = _init_settings(name, tmp_path / "missing", confd)
+    assert settings["fp_release"] == "no"
+    assert settings["directory"] == "/srv/checkout"
+    if name == "web":
+        assert settings["command"] == "/srv/checkout/.venv/bin/gunicorn"
+        assert settings["command_args"] == (
+            "-w 2 -b 127.0.0.1:8000 --preload --no-control-socket festival_planner.wsgi:app"
+        )
+    else:
+        assert settings["command"] == "/srv/checkout/.venv/bin/python"
+        assert settings["command_args"] == "-m festival_planner.worker"
+
+
+def _fake_release(base: Path) -> tuple[Path, Path]:
+    """A release as deploy/release/build.sh lays it out: venv/ (no .venv), whose python can run
+    gunicorn, and console scripts that name the build path. Returns (root, config)."""
+    import shutil
+    import sys
+
+    root, config = _fake_install(base)
+    root.chmod(0o755)
+    shutil.rmtree(root / ".venv")
+    bin_dir = root / "venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    for d in (root / "venv", bin_dir):
+        d.chmod(0o755)
+    python = bin_dir / "python"
+    python.write_text(f'#!/bin/sh\nexec {sys.executable} "$@"\n', encoding="utf-8")
+    python.chmod(0o755)
+    gunicorn = bin_dir / "gunicorn"
+    gunicorn.write_text("#!/var/lib/ha-deploy-build/out/venv/bin/python\n", encoding="utf-8")
+    gunicorn.chmod(0o755)
+    root.chmod(0o555)
+    return root, config
+
+
+def test_alpine_check_passes_a_release(base):
+    root, config = _fake_release(base)
+    result = _run_check(root, config)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"ok ({root} runs as" in result.stdout
+    # The plain layout's shebang check does not apply to a release.
+    assert "built at another path" not in result.stderr
+
+
+def test_alpine_check_flags_an_incomplete_release(base):
+    root, config = _fake_release(base)
+    root.chmod(0o755)
+    (root / "venv" / "bin" / "python").unlink()
+    root.chmod(0o555)
+    result = _run_check(root, config)
+    assert result.returncode == 1
+    assert "the release in" in result.stderr and "incomplete" in result.stderr
+
+
+def test_alpine_check_flags_a_release_the_service_user_can_change(base):
+    import os
+
+    root, config = _fake_release(base)
+    if os.geteuid() == 0:
+        import pwd
+
+        nobody = pwd.getpwnam("nobody")
+        os.chown(root, nobody.pw_uid, nobody.pw_gid)
+    root.chmod(0o755)
+    result = _run_check(root, config)
+    assert result.returncode == 1
+    assert "can write to its own code" in result.stderr
+
+
+def _ci_check_names(ci: str) -> list[str]:
+    """The check names GitHub reports for ci.yml's jobs: the job id, and for a matrix job one
+    `id (value)` per value."""
+    jobs = ci.split("\njobs:\n", 1)[1]
+    names = []
+    job_re = r"^  ([a-z0-9_-]+):\n(.*?)(?=^  [a-z0-9_-]+:\n|\Z)"
+    for match in re.finditer(job_re, jobs, flags=re.M | re.S):
+        job, body = match.groups()
+        matrix = re.search(r"^\s+matrix:\n\s+[a-z-]+: \[(.*?)\]", body, flags=re.M)
+        if matrix:
+            values = [v.strip().strip("\"'") for v in matrix.group(1).split(",")]
+            names += [f"{job} ({v})" for v in values]
+        else:
+            names.append(job)
+    return names
+
+
+def test_ci_has_a_release_job_in_the_alpine_image():
+    ci = _text(".github/workflows/ci.yml")
+    alpine = ci.split("\n  alpine:\n", 1)[1].split("\n  release:\n", 1)[0]
+    release = ci.split("\n  release:\n", 1)[1]
+    image = re.search(r"ALPINE_IMAGE: (alpine@sha256:[0-9a-f]{64})\b", alpine).group(1)
+    assert re.search(rf"ALPINE_IMAGE: {re.escape(image)}\n", release)
+    assert "sh /src/deploy/release/rehearse.sh" in release
+    assert '"$ALPINE_IMAGE"' in release and ":ro" in release
+    # The new scripts are shellchecked with the alpine job's options.
+    for script in ("build.sh", "backup.sh", "rehearse.sh"):
+        assert f"deploy/release/{script}" in alpine, script
+
+
+def test_checks_value_lists_every_ci_job():
+    names = _ci_check_names(_text(".github/workflows/ci.yml"))
+    assert names == [
+        "lint",
+        "test (3.12)",
+        "test (3.13)",
+        "ui",
+        "leak-check",
+        "gitleaks",
+        "docker",
+        "alpine",
+        "release",
+    ]
+    checks = ",".join(names)
+    rehearse = _text("deploy/release/rehearse.sh")
+    assert f'CHECKS="{checks}"' in rehearse
+    assert f'checks="{checks}"' in _text("docs/deploy.md")
+
+
+def test_rehearsal_pins_ha_deploy_and_covers_the_rollback():
+    script = _text("deploy/release/rehearse.sh")
+    assert re.search(r"^HA_DEPLOY_SHA=[0-9a-f]{40}$", script, flags=re.M)
+    for needle in (
+        "install.sh --with-cron",
+        "manifest-check $CHECKOUT/deploy/app.toml --project $ID",
+        "ha-deploy adopt $ID --sha $A",
+        "rolled_back",
+        "ALL OK",
+    ):
+        assert needle in script, needle
+
+
+def test_deploy_doc_has_the_release_mode_section():
+    doc = _text("docs/deploy.md")
+    alpine = doc.split("## Alpine (native, no Docker)", 1)[1]
+    section = alpine.split("### Deployed by ha-deploy (release mode)", 1)[1].split("\n### ", 1)[0]
+    for needle in (
+        "deploy/app.toml",
+        "deploy/release/build.sh",
+        "deploy/release/backup.sh",
+        "/opt/festival-planner/current",
+        "mode=release",
+        "service=festival-planner-web,festival-planner-worker",
+        "user=festival",
+        "ha-deploy manifest-check",
+        "ha-deploy adopt festival",
+        "--sha",
+        "rc-update add festival-planner-worker default",
+        "/etc/crontabs/festival",
+        "rollback",
+        "FP_WEB_BIND",
+    ):
+        assert needle in section, needle
+    # Placeholders only.
+    assert "http://127.0.0.1:8000/healthz" in section
+    upgrades = alpine.split("### Upgrades", 1)[1].split("\n### ", 1)[0]
+    assert "ha-deploy" in upgrades and "not adopted" in upgrades

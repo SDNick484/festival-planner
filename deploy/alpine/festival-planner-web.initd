@@ -1,7 +1,8 @@
 #!/sbin/openrc-run
 # Festival Planner web service: gunicorn serving festival_planner.wsgi:app, supervised.
-# Install as /etc/init.d/festival-planner-web (install.sh does this). Settings and secrets come
-# from /etc/conf.d/festival-planner (root-owned, mode 600), shared with the worker service.
+# Install as /etc/init.d/festival-planner-web (install.sh does this, and so does ha-deploy's
+# release mode: deploy/app.toml names it). Settings and secrets come from
+# /etc/conf.d/festival-planner (root-owned, mode 600), shared with the worker service.
 
 description="Festival Planner web (gunicorn)"
 
@@ -15,6 +16,15 @@ if [ -r "$FP_CONF" ]; then
 	set +a
 fi
 FP_ROOT="${FP_ROOT:-/opt/festival-planner}"
+# Under ha-deploy's release mode (deploy/app.toml) the code is the release that
+# /opt/festival-planner/current points at, with its venv in venv/. It wins over an FP_ROOT line in
+# the conf.d file, which a host adopted from a plain install may still have. Without it, this is the
+# plain install: the checkout in FP_ROOT, with its venv in .venv/.
+fp_release=no
+if [ -d /opt/festival-planner/current ]; then
+	FP_ROOT=/opt/festival-planner/current
+	fp_release=yes
+fi
 
 supervisor="supervise-daemon"
 command="${FP_ROOT}/.venv/bin/gunicorn"
@@ -24,6 +34,12 @@ command="${FP_ROOT}/.venv/bin/gunicorn"
 # --preload loads the config and runs migrations and seeding once, before the workers fork.
 # --no-control-socket: the service user has no writable home directory for the control socket.
 command_args="-w 2 -b ${FP_WEB_BIND:-127.0.0.1:8000} --preload --no-control-socket festival_planner.wsgi:app"
+if [ "$fp_release" = yes ]; then
+	# A release's venv was built at another path, so its bin/gunicorn names the wrong interpreter:
+	# start gunicorn as a module of the release's own Python, with the same arguments.
+	command="${FP_ROOT}/venv/bin/python"
+	command_args="-m gunicorn ${command_args}"
+fi
 command_user="festival:festival"
 directory="${FP_ROOT}"
 output_log="/var/log/festival-planner/web.log"
@@ -43,7 +59,11 @@ start_pre() {
 		return 1
 	fi
 	if [ ! -x "$command" ]; then
-		eerror "$command not found: run deploy/alpine/install.sh first"
+		if [ "$fp_release" = yes ]; then
+			eerror "$command not found: the release in $FP_ROOT is incomplete"
+		else
+			eerror "$command not found: run deploy/alpine/install.sh first"
+		fi
 		return 1
 	fi
 	# The same checks install.sh ends with: a service that cannot run as festival stops here with
