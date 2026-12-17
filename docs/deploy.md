@@ -51,7 +51,7 @@ mailbox passwords. Do not set `DEV_AUTH_EMAIL` or
 docker build -t festival-planner:local .
 cp compose.example.yml compose.yml
 docker compose up -d
-curl http://127.0.0.1:8000/healthz     # {"ok":true}
+curl http://127.0.0.1:8000/healthz     # {"commit":null,"last_email_poll":null,"ok":true}
 ```
 
 The container runs as the unprivileged user `app` (uid 10001). The SQLite database lives in the
@@ -63,6 +63,15 @@ The `worker` service (mailbox polling and the daily jobs) runs `python -m festiv
 from the same image. Run exactly one. It has no web port, so its container healthcheck is off;
 monitor `last_email_poll` in the web service's `/healthz` instead (the UTC time of the last
 successful poll, `null` before the first). Stopping it (`docker compose stop worker`) is clean.
+
+`/healthz` also reports `commit`: the 40 character SHA from the first line of the `COMMIT` file in
+the directory that holds the `festival_planner` package (the release root, or a checkout). The file
+is read on every request. The release root is resolved once, when the process loads the package, so
+after a deploy moves the release link, `commit` keeps reporting the release the running process was
+loaded from until the service restarts. `commit` is `null` when the file is missing, unreadable, or its first line is not exactly
+40 lowercase hex digits; a plain checkout and the Docker image report `null`. The commit of a public
+repository is not a secret, and `/healthz` sits outside Access for uptime checks, so exposing it there
+is intentional.
 
 ## 4. Cloudflare Tunnel and Access
 
@@ -302,7 +311,7 @@ rc-update add festival-planner-web default
 rc-update add festival-planner-worker default
 rc-service festival-planner-web start
 rc-service festival-planner-worker start
-wget -qO- http://127.0.0.1:8000/healthz     # {"last_email_poll":null,"ok":true} (or your FP_WEB_BIND)
+wget -qO- http://127.0.0.1:8000/healthz     # {"commit":null,"last_email_poll":null,"ok":true} (or your FP_WEB_BIND)
 ```
 
 Both services use `supervise-daemon`, so a crash is respawned after five seconds, and both need

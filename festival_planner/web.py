@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 
 from flask import Flask, Response, jsonify
 
-from festival_planner import auth, db, seed
+from festival_planner import auth, commit, db, seed
 from festival_planner.api import register_api
 from festival_planner.api.share import ShareTokenMiddleware, register_share_pages
 from festival_planner.mcp import PathTokenMiddleware, register_mcp
@@ -56,7 +56,8 @@ def create_app(config: Config | None = None) -> Flask:
         last_poll = None
         if app.config["DATABASE"] is not None:
             last_poll = emails.last_email_poll(db.get_db())
-        return jsonify(ok=True, last_email_poll=last_poll)
+        # commit: the release's COMMIT file (null when absent or malformed); read on every request.
+        return jsonify(ok=True, last_email_poll=last_poll, commit=commit.read_commit())
 
     register_api(app)
     register_ui(app)
