@@ -2,7 +2,9 @@
 # Check that a native Alpine install of Festival Planner can actually run as its service user.
 #
 # Usage: sh deploy/alpine/check.sh [ROOT] [CONFIG]
-#   ROOT    the install root (default: the checkout this script is in)
+#   ROOT    the install root (default: the checkout or release this script is in): a plain
+#           install's checkout, with its venv in .venv, or a release of ha-deploy's release mode
+#           (/opt/festival-planner/current), with its venv in venv
 #   CONFIG  the settings file (default: $FP_CONFIG, else /etc/festival-planner/config.toml);
 #           when it does not exist yet, only the code is checked
 #
@@ -59,14 +61,31 @@ first_closed_dir() {
     return 0
 }
 
-venv_bin="$root/.venv/bin"
+# The layout. A plain install starts .venv/bin/gunicorn, built in place. A release (built by
+# deploy/release/build.sh) has no .venv: its venv was built at another path, so it starts
+# `venv/bin/python -m gunicorn`, and its console scripts' first lines are expected to be wrong.
+if [ -d "$root/venv" ] && [ ! -e "$root/.venv" ]; then
+    layout=release
+    venv_bin="$root/venv/bin"
+else
+    layout=plain
+    venv_bin="$root/.venv/bin"
+fi
 gunicorn="$venv_bin/gunicorn"
+python="$venv_bin/python"
 
 # 1. The code is there and reachable.
 closed=$(first_closed_dir "$root")
 if [ -n "$closed" ]; then
     problem "the $fp_user user cannot enter $closed, so it cannot run the app in $root." \
         "Install under /opt/festival-planner (not under /root or a home directory)."
+elif [ "$layout" = release ]; then
+    # 2 and 3 for a release: the service user can start gunicorn from the release's own Python.
+    if [ ! -x "$python" ]; then
+        problem "$python not found: the release in $root is incomplete"
+    elif ! as_user "cd $(q "$root") && $(q "$python") -m gunicorn --version >/dev/null 2>&1"; then
+        problem "the $fp_user user cannot run $python -m gunicorn --version in $root"
+    fi
 elif [ ! -x "$gunicorn" ]; then
     problem "$gunicorn not found: run deploy/alpine/install.sh"
 else
@@ -92,7 +111,6 @@ fi
 
 # 5. The settings file names an absolute data_dir that the service user can write to.
 if [ -f "$config" ]; then
-    python="$venv_bin/python"
     [ -x "$python" ] || python=python3
     if ! data_dir=$("$python" - "$config" <<'PY'
 import sys

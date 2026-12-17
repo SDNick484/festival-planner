@@ -405,7 +405,89 @@ bodies and the whole activity log, so keep the folder private and encrypt any of
 restore: stop both services, copy a backup over `/var/lib/festival-planner/festival.db` (delete any
 `festival.db-wal` and `festival.db-shm`; keep owner `festival`, mode 600), and start them again.
 
+### Deployed by ha-deploy (release mode)
+
+A host that runs [ha-deploy](https://github.com/SDNick484/ha-deploy) can deploy every green merge
+to `main` by itself: it builds the commit, snapshots the data, switches to the new release,
+restarts both services, and rolls back on its own when the new release does not report its commit
+on `/healthz`. The repository provides:
+
+- `deploy/app.toml`, the manifest (schema 1 of ha-deploy's `docs/contract.md`): the user
+  `festival`, the two services in start order with their init scripts, the data directory
+  `/var/lib/festival-planner`, the Alpine packages, the build, the daily backup job, and the paths
+  whose changes alone need no deploy. It holds nothing host specific. There is no `migrate` step:
+  the web service applies migrations when it starts.
+- `deploy/release/build.sh`, which ha-deploy runs as its unprivileged `deploy-build` user in an
+  export of the commit. It makes a `venv` with `python3 -m venv --copies` and the system Python,
+  installs exactly the locked dependencies from `uv.lock` into it (no dev tools, every hash
+  checked, never a downloaded Python), and copies the `festival_planner` package,
+  `scripts/backup.sh`, `deploy/alpine/check.sh`, and `config.example.toml` beside it. Nothing else:
+  no tests, docs, or CI files.
+- The two init scripts. When `/opt/festival-planner/current` exists they run the release it points
+  at: the web service as `venv/bin/python -m gunicorn` with the same arguments as before, and the
+  worker as `venv/bin/python -m festival_planner.worker`. `current` wins over an `FP_ROOT` line in
+  `/etc/conf.d/festival-planner`. Without `current` they run the plain install exactly as before.
+- `deploy/release/backup.sh`, the daily backup, which ha-deploy installs as
+  `/etc/periodic/daily/festival-backup` and runs from `current` as `festival`. It writes to
+  `/var/backups/festival-planner`, which `install.sh` creates, and fails with the fix when that
+  directory is missing.
+- `deploy/release/rehearse.sh`, which the CI `release` job runs: a plain install, then a real adopt,
+  a deploy, and a deploy that cannot start and is rolled back, with ha-deploy at a pinned commit.
+
+The deployer never reads or writes `/etc/conf.d/festival-planner` or
+`/etc/festival-planner/config.toml`, and nothing in this setup copies an example over either one.
+
+**The registry line.** One line in `/etc/ha-deploy/projects.conf` on the deploy host. With
+placeholders:
+
+```
+festival name="Festival Planner" mode=release repo=SDNick484/festival-planner src=/srv/apps/festival-planner dest=/opt/festival-planner service=festival-planner-web,festival-planner-worker user=festival health=http://127.0.0.1:8000/healthz checks="lint,test (3.12),test (3.13),ui,leak-check,gitleaks,docker,alpine,release"
+```
+
+`health=` must be an address the web service really listens on: the `FP_WEB_BIND` value in
+`/etc/conf.d/festival-planner`, or `127.0.0.1:8000` when that is unset. `checks=` names every CI
+job, `release` included, so a commit deploys only once the rehearsal has passed on it.
+
+**Adopting a plain install.** Once, on the deploy host, with the plain install above running. As
+root unless a line says otherwise:
+
+1. Clone the repository for the deployer:
+   `su -s /bin/sh deploy -c 'git clone https://github.com/SDNick484/festival-planner /srv/apps/festival-planner'`.
+2. `vim /etc/ha-deploy/projects.conf` and add the registry line above. Check `FP_WEB_BIND` in
+   `/etc/conf.d/festival-planner` first and set `health=` to match.
+3. `su -s /bin/sh deploy -c 'ha-deploy manifest-check /srv/apps/festival-planner/deploy/app.toml --project festival'`,
+   then `rc-service ha-deploy reload`.
+4. `su -s /bin/sh deploy -c 'ha-deploy adopt festival'`. If the running install reports no commit on
+   `/healthz` (it predates the `commit` field, or has no `COMMIT` file, as a plain checkout does),
+   pass the installed commit:
+   `su -s /bin/sh deploy -c "ha-deploy adopt festival --sha $(git -C /opt/festival-planner rev-parse HEAD)"`.
+5. Make sure both services start at boot: `rc-update add festival-planner-web default` and
+   `rc-update add festival-planner-worker default`.
+6. If `/etc/crontabs/festival` exists (from `install.sh --with-cron`), remove it: the manifest's
+   daily job replaces it, and it runs the old checkout's copy of `scripts/backup.sh`.
+7. After the app has run from `current` for a while, remove the old checkout's files from
+   `/opt/festival-planner`, leaving `releases/` and `current`.
+8. In Home Assistant, label the new entities `deploy` and add the card (`docs/home-assistant.md` in
+   ha-deploy).
+
+If `adopt` fails it undoes nothing: its last lines say which saved init scripts and which snapshot
+to put back.
+
+**Afterwards.** Upgrades happen on merge: the deployer's poll deploys each green commit on `main`,
+except one whose changes are all under the manifest's `ignore_paths`. `git pull` and `install.sh`
+in `/opt/festival-planner` are no longer how the host is updated; the code that runs is a
+root-owned release under `/opt/festival-planner/releases/`. Rollback is the deployer's: a release
+that does not report its commit within the manifest's `health_timeout_s` is rolled back with the
+data snapshot taken before the switch, and that commit is never retried by itself. To go back by
+hand, `su -s /bin/sh deploy -c 'ha-deploy run festival rollback'` (or the rollback button in Home
+Assistant). Settings and secrets are still edited by hand as above, followed by
+`rc-service festival-planner-web restart` and `rc-service festival-planner-worker restart`, and the
+install check is `sh /opt/festival-planner/current/deploy/alpine/check.sh`.
+
 ### Upgrades
+
+These steps are for a plain install that ha-deploy has not adopted (no `/opt/festival-planner/current`).
+On an adopted host, merges to `main` deploy themselves (the section above); do not `git pull` there.
 
 ```sh
 cd /opt/festival-planner
