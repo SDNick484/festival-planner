@@ -240,7 +240,7 @@ def test_poll_requires_configuration(con, cfg, tmp_path):
 def test_healthz_reports_last_poll(cfg, tmp_path):
     app = create_app(cfg)
     client = app.test_client()
-    assert client.get("/healthz").json == {"ok": True, "last_email_poll": None}
+    assert client.get("/healthz").json == {"ok": True, "last_email_poll": None, "commit": None}
 
     con = db.connect(tmp_path / db.DB_FILENAME)
     try:
@@ -249,4 +249,4 @@ def test_healthz_reports_last_poll(cfg, tmp_path):
         con.close()
     r = client.get("/healthz")
     assert r.status_code == 200
-    assert r.json == {"ok": True, "last_email_poll": "2099-10-01T12:00:00Z"}
+    assert r.json == {"ok": True, "last_email_poll": "2099-10-01T12:00:00Z", "commit": None}
